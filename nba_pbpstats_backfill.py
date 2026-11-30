@@ -1,4 +1,4 @@
-"""Resumable PBP Stats daily advanced backfill."""
+"""LOCKBOX ULTRA V1.1 - Resumable PBP Stats historical backfill."""
 
 import argparse
 import gzip
@@ -13,14 +13,22 @@ from collections import Counter
 from datetime import date, datetime, timezone
 from pathlib import Path
 
+
 BASE = 'https://api.pbpstats.com'
+
 COMMON = {
     'Season': '2026-27',
     'SeasonType': 'Regular Season'
 }
+
 KINDS = ('Player', 'Team', 'Opponent')
+
 START = '2026-10-20'
 DEFAULT_END = '2026-11-29'
+
+REQUEST_TIMEOUT = 90
+MAX_ATTEMPTS = 3
+RETRYABLE_HTTP = (500, 502, 503, 504)
 
 
 def require(ok, message):
@@ -29,7 +37,6 @@ def require(ok, message):
 
 
 def fetch(endpoint, params, delay):
-    time.sleep(delay)
 
     url = BASE + endpoint + '?' + urllib.parse.urlencode(params)
 
@@ -37,33 +44,94 @@ def fetch(endpoint, params, delay):
         url,
         headers={
             'Accept': 'application/json',
-            'User-Agent': 'NBA-LOCKBOX-Personal-Research/1.0'
+            'User-Agent': 'NBA-LOCKBOX-Personal-Research/1.1'
         }
     )
 
-    try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            raw = r.read(16000001)
+    for attempt in range(MAX_ATTEMPTS):
 
-        require(len(raw) <= 16000000, 'Response too large')
-        return json.loads(raw)
+        wait = max(delay, 5)
 
-    except urllib.error.HTTPError as e:
-        raise RuntimeError(
-            f"HTTP {e.code}; collection stopped. "
-            f"Retry-After: {e.headers.get('Retry-After', 'not supplied')}"
-        ) from None
+        if attempt > 0:
+            wait = max(wait, 30 * attempt)
+
+        time.sleep(wait)
+
+        print(
+            f'{endpoint}: '
+            f'{params.get("FromDate", "schedule")} '
+            f'{params.get("Type", "")} '
+            f'attempt {attempt + 1}/{MAX_ATTEMPTS}',
+            flush=True
+        )
+
+        try:
+
+            with urllib.request.urlopen(
+                req,
+                timeout=REQUEST_TIMEOUT
+            ) as response:
+
+                raw = response.read(16000001)
+
+            require(
+                len(raw) <= 16000000,
+                'Response too large'
+            )
+
+            return json.loads(raw)
+
+        except urllib.error.HTTPError as e:
+
+            retry_after = e.headers.get('Retry-After')
+
+            if (
+                e.code not in RETRYABLE_HTTP
+                or attempt == MAX_ATTEMPTS - 1
+                or retry_after
+            ):
+
+                raise RuntimeError(
+                    f'HTTP {e.code}; collection stopped. '
+                    f'Retry-After: '
+                    f'{retry_after or "not supplied"}'
+                ) from e
+
+            print(
+                f'HTTP {e.code}: temporary server error. '
+                f'Waiting before retry.',
+                flush=True
+            )
+
+        except (TimeoutError, urllib.error.URLError) as e:
+
+            if attempt == MAX_ATTEMPTS - 1:
+                raise
+
+            print(
+                f'Temporary connection failure: {e}',
+                flush=True
+            )
+
+    raise RuntimeError('Request attempts exhausted')
 
 
 def group_schedule(payload, start, end):
+
     days = {}
     seen = set()
+
     rows = payload['results']
 
-    require(isinstance(rows, list) and rows, 'Empty schedule')
+    require(
+        isinstance(rows, list) and rows,
+        'Empty schedule'
+    )
 
     for g in rows:
+
         day = str(g['Date'])[:10]
+
         date.fromisoformat(day)
 
         if not start <= day <= end:
@@ -71,7 +139,11 @@ def group_schedule(payload, start, end):
 
         gid = str(g['GameId'])
 
-        require(gid not in seen, 'Duplicate schedule game')
+        require(
+            gid not in seen,
+            'Duplicate schedule game'
+        )
+
         seen.add(gid)
 
         if not all(
@@ -84,14 +156,20 @@ def group_schedule(payload, start, end):
 
         days.setdefault(day, []).append(g)
 
-    require(days, 'No completed games in requested range')
+    require(
+        days,
+        'No completed games in requested range'
+    )
+
     return days
 
 
 def validate(day, games, payloads):
+
     expected = {}
 
     for g in games:
+
         require(
             str(g['Date'])[:10] == day,
             'Schedule date mismatch'
@@ -101,6 +179,7 @@ def validate(day, games, payloads):
             ('Home', 'Away'),
             ('Away', 'Home')
         ):
+
             tid = str(g[side + 'TeamId'])
 
             require(
@@ -118,6 +197,7 @@ def validate(day, games, payloads):
     counts = {}
 
     for kind in KINDS:
+
         rows = payloads[kind]['multi_row_table_data']
 
         require(
@@ -130,8 +210,10 @@ def validate(day, games, payloads):
         points = Counter()
 
         for r in rows:
+
             tid = str(r['TeamId'])
             entity = str(r['EntityId'])
+
             key = (tid, entity)
 
             require(
@@ -143,14 +225,17 @@ def validate(day, games, payloads):
             teams.add(tid)
 
             require(
-                tid in expected and r['GamesPlayed'] == 1,
+                tid in expected
+                and r['GamesPlayed'] == 1,
                 f'{kind}: wrong date or team'
             )
 
             if kind == 'Player':
+
                 points[tid] += r.get('Points', 0)
 
             else:
+
                 require(
                     entity == tid,
                     f'{kind}: unexpected entity'
@@ -180,6 +265,7 @@ def validate(day, games, payloads):
                 )
 
                 for suffix in ('FGA', 'FGM'):
+
                     zones = sum(
                         r.get(z + suffix, 0)
                         for z in (
@@ -207,6 +293,7 @@ def validate(day, games, payloads):
         )
 
         if kind == 'Player':
+
             require(
                 all(
                     points[t] == e[0]
@@ -221,10 +308,19 @@ def validate(day, games, payloads):
 
 
 def save_day(root, day, games, payloads):
-    counts = validate(day, games, payloads)
+
+    counts = validate(
+        day,
+        games,
+        payloads
+    )
 
     dest = root / 'days' / (day + '.json.gz')
-    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    dest.parent.mkdir(
+        parents=True,
+        exist_ok=True
+    )
 
     tmp = dest.with_suffix('.tmp')
 
@@ -232,13 +328,22 @@ def save_day(root, day, games, payloads):
         'date': day,
         'source': 'PBP Stats',
         'season': COMMON['Season'],
-        'collected_utc': datetime.now(timezone.utc).isoformat(),
+
+        'collected_utc': datetime.now(
+            timezone.utc
+        ).isoformat(),
+
         'games': games,
         'counts': counts,
         'payloads': payloads
     }
 
-    with gzip.open(tmp, 'wt', encoding='utf-8') as f:
+    with gzip.open(
+        tmp,
+        'wt',
+        encoding='utf-8'
+    ) as f:
+
         json.dump(
             record,
             f,
@@ -247,29 +352,44 @@ def save_day(root, day, games, payloads):
         )
 
     tmp.replace(dest)
+
     return counts
 
 
 def cached(root, day, games):
+
     p = root / 'days' / (day + '.json.gz')
 
     if not p.exists():
         return False
 
     try:
-        with gzip.open(p, 'rt', encoding='utf-8') as f:
+
+        with gzip.open(
+            p,
+            'rt',
+            encoding='utf-8'
+        ) as f:
+
             r = json.load(f)
 
         return (
             r['date'] == day
+
             and r['season'] == COMMON['Season']
+
             and {
-                str(g['GameId']) for g in r['games']
+                str(g['GameId'])
+                for g in r['games']
             } == {
-                str(g['GameId']) for g in games
+                str(g['GameId'])
+                for g in games
             }
+
             and validate(
-                day, games, r['payloads']
+                day,
+                games,
+                r['payloads']
             ) == r['counts']
         )
 
@@ -280,10 +400,12 @@ def cached(root, day, games):
         KeyError,
         TypeError
     ):
+
         return False
 
 
 def manifest(root, days):
+
     done = [
         d for d in sorted(days)
         if cached(root, d, days[d])
@@ -291,11 +413,23 @@ def manifest(root, days):
 
     result = {
         'target_dates': len(days),
+
         'verified_dates': len(done),
-        'target_games': sum(map(len, days.values())),
-        'verified_games': sum(len(days[d]) for d in done),
+
+        'target_games': sum(
+            map(len, days.values())
+        ),
+
+        'verified_games': sum(
+            len(days[d]) for d in done
+        ),
+
         'verified_days': done,
-        'pending_days': sorted(set(days) - set(done)),
+
+        'pending_days': sorted(
+            set(days) - set(done)
+        ),
+
         'scope': (
             'Daily advanced totals; '
             'PBP Stats internal reconciliation; '
@@ -304,9 +438,13 @@ def manifest(root, days):
     }
 
     p = root / 'manifest.json'
+
     tmp = p.with_suffix('.tmp')
 
-    tmp.write_text(json.dumps(result, indent=2) + '\n')
+    tmp.write_text(
+        json.dumps(result, indent=2) + '\n'
+    )
+
     tmp.replace(p)
 
     print(
@@ -318,15 +456,25 @@ def manifest(root, days):
         result['verified_games'],
         '/',
         result['target_games'],
-        'games'
+        'games',
+        flush=True
     )
 
     return result
 
 
-def run(root, start, end, batch, delay, seed=None):
+def run(
+    root,
+    start,
+    end,
+    batch,
+    delay,
+    seed=None
+):
+
     require(
-        date.fromisoformat(start) <= date.fromisoformat(end),
+        date.fromisoformat(start)
+        <= date.fromisoformat(end),
         'Invalid date range'
     )
 
@@ -335,44 +483,97 @@ def run(root, start, end, batch, delay, seed=None):
         'Batch 1-7 days; delay at least 5 seconds'
     )
 
-    root.mkdir(parents=True, exist_ok=True)
+    root.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+    print(
+        'LOCKBOX ULTRA Historical Backfill V1.1',
+        flush=True
+    )
 
     if seed:
+
         with zipfile.ZipFile(seed) as z:
+
             load = lambda name: json.loads(
                 z.read(name + '.json')
             )
 
             days = group_schedule(
-                load('schedule'), start, end
+                load('schedule'),
+                start,
+                end
             )
 
-            day = load('report')['validation']['target_date']
+            day = load('report')[
+                'validation'
+            ]['target_date']
 
-            require(day in days, 'Audit date outside scope')
+            require(
+                day in days,
+                'Audit date outside scope'
+            )
 
             save_day(
                 root,
                 day,
                 days[day],
-                {k: load('daily_' + k) for k in KINDS}
+                {
+                    k: load('daily_' + k)
+                    for k in KINDS
+                }
             )
 
         return manifest(root, days)
 
     days = group_schedule(
-        fetch('/get-games/nba', COMMON, delay),
+        fetch(
+            '/get-games/nba',
+            COMMON,
+            delay
+        ),
         start,
         end
     )
 
     pending = [
-        d for d in sorted(days, reverse=True)
-        if not cached(root, d, days[d])
+        d for d in sorted(
+            days,
+            reverse=True
+        )
+        if not cached(
+            root,
+            d,
+            days[d]
+        )
     ]
 
+    print(
+        f'{len(days) - len(pending)} dates already validated.',
+        flush=True
+    )
+
+    print(
+        f'{len(pending)} dates remaining.',
+        flush=True
+    )
+
+    print(
+        f'Collecting up to {batch} new dates.',
+        flush=True
+    )
+
     try:
+
         for day in pending[:batch]:
+
+            print(
+                f'Collecting {day}',
+                flush=True
+            )
+
             payloads = {
                 k: fetch(
                     '/get-totals/nba',
@@ -387,22 +588,30 @@ def run(root, start, end, batch, delay, seed=None):
                 for k in KINDS
             }
 
-            save_day(
-                root, day, days[day], payloads
+            counts = save_day(
+                root,
+                day,
+                days[day],
+                payloads
             )
 
             print(
                 day,
-                'validated and saved',
+                'validated and saved:',
+                counts,
                 flush=True
             )
 
     finally:
+
         manifest(root, days)
 
 
 if __name__ == '__main__':
-    p = argparse.ArgumentParser(description=__doc__)
+
+    p = argparse.ArgumentParser(
+        description=__doc__
+    )
 
     p.add_argument(
         '--out',
@@ -410,11 +619,32 @@ if __name__ == '__main__':
         default=Path('private_pbpstats')
     )
 
-    p.add_argument('--start', default=START)
-    p.add_argument('--end', default=DEFAULT_END)
-    p.add_argument('--batch', type=int, default=5)
-    p.add_argument('--delay', type=float, default=5)
-    p.add_argument('--seed-audit', type=Path)
+    p.add_argument(
+        '--start',
+        default=START
+    )
+
+    p.add_argument(
+        '--end',
+        default=DEFAULT_END
+    )
+
+    p.add_argument(
+        '--batch',
+        type=int,
+        default=5
+    )
+
+    p.add_argument(
+        '--delay',
+        type=float,
+        default=5
+    )
+
+    p.add_argument(
+        '--seed-audit',
+        type=Path
+    )
 
     a = p.parse_args()
 
